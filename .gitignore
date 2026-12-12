@@ -1,0 +1,7 @@
+# Liste blanche : seuls les fichiers du site partent sur GitHub (jamais sauvegardes/ ni .claude/)
+/*
+!/index.html
+!/projets/
+!/cv-alexis-thevin.jpg
+!/.nojekyll
+!/.gitignore

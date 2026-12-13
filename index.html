@@ -3580,8 +3580,13 @@ function buildScreens() {
 function screenMsg(big, small = '', dur = 4, col = '#da291c') { SCR.msg = { big, small, col }; SCR.msgT = dur; }
 function drawScreen(t) {
   const g = SCR.ctx, W = 1024, H = 440;
+  // au repos, l'écran montre toujours le même texte : on ne le redessine (et on ne le renvoie à la carte graphique)
+  // que s'il a changé, c'est-à-dire après un message ou quand une police finit de charger
+  const on = SCR.msg && SCR.msgT > 0, key = on ? null : 'repos|' + document.fonts.status + '|' + document.fonts.size;
+  if (key && key === SCR.drawn) { SCR.msgStart = t; return false; }
+  SCR.drawn = key;
   g.clearRect(0, 0, W, H);
-  if (SCR.msg && SCR.msgT > 0) {
+  if (on) {
     const m = SCR.msg, k = Math.min(1, (t - (SCR.msgStart || t)) * 3);
     g.fillStyle = m.col; g.fillRect(0, 0, W, H);
     g.save(); g.globalAlpha = 0.18; g.fillStyle = '#000';
@@ -3592,11 +3597,12 @@ function drawScreen(t) {
     g.fillStyle = '#fff'; g.font = '900 210px "Big Shoulders Display", Impact, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
     g.fillText(m.big, 0, 0); g.restore();
     if (m.small) { g.fillStyle = '#fff'; g.font = '700 40px "Barlow Condensed", sans-serif'; g.textAlign = 'center'; g.fillText(m.small, W / 2, H - 52); }
-    return;
+    return true;
   }
   SCR.msgStart = t;
   g.fillStyle = '#f5f7fb'; g.textBaseline = 'middle';
   g.globalAlpha = 0.85; g.textAlign = 'right'; g.font = '800 26px "Big Shoulders Display", Impact, sans-serif'; g.fillText('ALEXIS THEVIN · EN DIRECT', W - 30, H - 30); g.globalAlpha = 1;
+  return true;
 }
 
 /* =====================================================================
@@ -5898,7 +5904,7 @@ function loop() {
   for (const k of ['normal', 'goal', 'ola']) LED[k].offset.x += dt * 0.03;
   LED.ring.offset.x += dt * 0.012;
   SCR.msgT -= dt;
-  if (t - SCR.last > 0.08) { drawScreen(t); SCR.tex.needsUpdate = true; SCR.last = t; }
+  if (t - SCR.last > 0.08) { if (drawScreen(t)) SCR.tex.needsUpdate = true; SCR.last = t; }
   updateMatch(dt);
   animateFlags(t); animateNets(dt);
   updateRockets(dt); updatePyro(dt);

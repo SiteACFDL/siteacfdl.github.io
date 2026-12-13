@@ -697,6 +697,13 @@ const LOAD = {
    ===================================================================== */
 const stage = $('#stage');
 const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance', stencil: false });
+// lumières éteintes (les torches restent à 0 tant qu'on ne les allume pas) : chaque pixel calculait leur éclairage pour
+// ajouter zéro ; on saute ce calcul nul, le résultat est le même
+{
+  const C = THREE.ShaderChunk, call = 'RE_Direct( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );';
+  const parts = C.lights_fragment_begin.split(call);
+  if (parts.length === 4) C.lights_fragment_begin = parts.join('if ( directLight.visible ) ' + call);
+}
 let PR = Math.min(window.devicePixelRatio || 1, MOBILE ? 1.25 : 1.6);
 renderer.setPixelRatio(PR);
 renderer.setSize(innerWidth, innerHeight);
@@ -907,6 +914,27 @@ function hull2(pts) {
   return lo.concat(up);
 }
 function cityPart(g, v) { g.setAttribute('aPart', new THREE.BufferAttribute(new Float32Array(g.attributes.position.count).fill(v), 1)); return g; }
+// sommets partagés seulement quand ils sont identiques au bit près : mêmes triangles, dans le même ordre, mêmes valeurs,
+// donc exactement la même image, avec bien moins de sommets à calculer
+function exactIndex(g) {
+  const names = Object.keys(g.attributes), n = g.attributes.position.count, bits = names.map((nm) => new Uint32Array(g.attributes[nm].array.buffer, g.attributes[nm].array.byteOffset, g.attributes[nm].array.length));
+  const map = new Map(), idx = new Uint32Array(n), keep = [];
+  for (let i = 0; i < n; i++) {
+    let key = '';
+    names.forEach((nm, a) => { const sz = g.attributes[nm].itemSize; for (let c = 0; c < sz; c++) key += bits[a][i * sz + c] + ','; });
+    let j = map.get(key);
+    if (j === undefined) { j = keep.length; map.set(key, j); keep.push(i); }
+    idx[i] = j;
+  }
+  const out = new THREE.BufferGeometry();
+  for (const nm of names) {
+    const at = g.attributes[nm], sz = at.itemSize, arr = new at.array.constructor(keep.length * sz);
+    keep.forEach((i, j) => { for (let c = 0; c < sz; c++) arr[j * sz + c] = at.array[i * sz + c]; });
+    out.setAttribute(nm, new THREE.BufferAttribute(arr, sz, at.normalized));
+  }
+  out.setIndex(new THREE.BufferAttribute(keep.length < 65536 ? new Uint16Array(idx) : idx, 1));
+  return out;
+}
 /* le parvis du stade (matériau standard, ombres réelles) reçoit aussi les flaques des lampadaires la nuit */
 function nightPools(mat, k, yTop) {
   const top = yTop !== undefined;
@@ -1677,7 +1705,8 @@ void main(){
     const cn = crown.attributes.normal;
     for (let i = 0; i < cp.count; i++) { const x = cp.getX(i), y = cp.getY(i), z = cp.getZ(i), k = 1 + 0.16 * Math.sin(x * 5.1 + z * 3.7) * Math.cos(y * 4.3 + x * 2.1); cn.setXYZ(i, x, y, z); cp.setXYZ(i, x * k, y * k, z * k); }
     crown.scale(2.6, 2.3, 2.6).translate(0, 5.3, 0); cityPart(crown, 1);
-    const geo = mergeGeometries([trunk, crown]);
+    // 270 → 54 sommets par arbre, pour 9 500 arbres (voir exactIndex) : l'image ne change pas
+    const geo = exactIndex(mergeGeometries([trunk, crown]).deleteAttribute('uv'));
     const mesh = new THREE.InstancedMesh(geo, cityMat(`attribute float aPart; uniform float uTime; varying vec3 vW, vN, vC; varying float vZ, vP, vY;
 void main(){
   vec3 p = position;
@@ -2993,6 +3022,84 @@ uniform float uTime, uWavePos, uWaveAmp, uJump, uJumpAway, uUltras, uTifoRev, uT
         vColor = mix(aSkin, hair, hm*step(0.12, fract(aInfo.y*3.7)));
       } else if (aPart > 2.5) { vColor = vec3(0.045,0.05,0.055); }`);
 };
+/* ---- fluidité : on ne calcule que ce qui peut se voir (l'image reste la même) ---- */
+// La foule et les sièges sont découpés en secteurs de deux blocs voisins, qui lisent les mêmes données que l'ensemble
+// (mêmes tampons, simplement décalés). Avant chaque rendu, seuls les secteurs dans le champ de la caméra sont dessinés :
+// l'écran géant n'en voit que quelques-uns, une place assise à peine la moitié. Quand tout est dans le champ
+// (vue d'ensemble), l'ensemble est dessiné d'un seul coup, comme avant.
+const CROWD = [];
+function sectorize(master, names, groupOf, pad, yLo, yHi) {
+  const geo = master.geometry, n = master.count;
+  const share = (attr, size) => new THREE.InstancedInterleavedBuffer(attr.array, size);
+  const im = share(master.instanceMatrix, 16), ic = share(master.instanceColor, 3);
+  master.instanceMatrix = new THREE.InterleavedBufferAttribute(im, 16, 0);
+  master.instanceColor = new THREE.InterleavedBufferAttribute(ic, 3, 0);
+  const ex = names.map((nm) => { const at = geo.attributes[nm], d = share(at, at.itemSize); geo.setAttribute(nm, new THREE.InterleavedBufferAttribute(d, at.itemSize, 0)); return [nm, d, at.itemSize]; });
+  const part = { master, list: [] }, a = im.array;
+  for (let s = 0, i = 1; i <= n; i++) {
+    if (i < n && groupOf(i) === groupOf(s)) continue;
+    const g = new THREE.BufferGeometry(); g.setIndex(geo.index);
+    for (const nm in geo.attributes) if (!names.includes(nm)) g.setAttribute(nm, geo.attributes[nm]);
+    for (const [nm, d, sz] of ex) g.setAttribute(nm, new THREE.InterleavedBufferAttribute(d, sz, s * sz));
+    const m = new THREE.InstancedMesh(g, master.material, 0);
+    m.instanceMatrix = new THREE.InterleavedBufferAttribute(im, 16, s * 16);
+    m.instanceColor = new THREE.InterleavedBufferAttribute(ic, 3, s * 3);
+    m.count = i - s; m.frustumCulled = false; m.visible = false;
+    // boîte orientée comme le pan de tribune (vers le terrain, le long, en hauteur), marges comprises : debout, bras levés, sauts
+    let ux = 0, uz = 0;
+    for (let k = s; k < i; k++) { ux += a[k * 16 + 8]; uz += a[k * 16 + 10]; }
+    const L = Math.hypot(ux, uz) || 1; ux /= L; uz /= L;
+    let d0 = Infinity, d1 = -Infinity, t0 = Infinity, t1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+    for (let k = s; k < i; k++) {
+      const x = a[k * 16 + 12], y = a[k * 16 + 13], z = a[k * 16 + 14], d = x * ux + z * uz, t = z * ux - x * uz;
+      d0 = Math.min(d0, d); d1 = Math.max(d1, d); t0 = Math.min(t0, t); t1 = Math.max(t1, t); y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+    }
+    const c = new Float32Array(24); let j = 0;
+    for (const d of [d0 - pad, d1 + pad]) for (const t of [t0 - pad, t1 + pad]) for (const y of [y0 + yLo, y1 + yHi]) { c[j++] = d * ux - t * uz; c[j++] = y; c[j++] = d * uz + t * ux; }
+    part.list.push({ mesh: m, c });
+    scene.add(m);
+    s = i;
+  }
+  master.frustumCulled = false;
+  scene.add(master);
+  CROWD.push(part);
+}
+const _cF = new THREE.Frustum(), _cM = new THREE.Matrix4();
+function crowdCull(cam) {
+  cam.updateMatrixWorld();
+  _cF.setFromProjectionMatrix(_cM.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse));
+  for (const part of CROWD) {
+    let n = 0;
+    for (const sec of part.list) {
+      // hors champ seulement si les 8 coins de la boîte sont du mauvais côté d'un même plan : jamais de faux « hors champ »
+      let inside = true;
+      for (const pl of _cF.planes) {
+        const N = pl.normal, w = pl.constant, c = sec.c; let out = true;
+        for (let j = 0; j < 24; j += 3) if (N.x * c[j] + N.y * c[j + 1] + N.z * c[j + 2] + w >= 0) { out = false; break; }
+        if (out) { inside = false; break; }
+      }
+      sec.mesh.visible = inside; if (inside) n++;
+    }
+    const all = n === part.list.length;
+    part.master.visible = all;
+    if (all) for (const sec of part.list) sec.mesh.visible = false;
+  }
+}
+// Ombres : seuls la pelouse et quelques sols en reçoivent. Les autres matériaux calculaient quand même, à chaque sommet
+// (des millions par image avec la foule), leur position dans les deux cartes d'ombre, pour ne jamais s'en servir.
+function dropUnusedShadows() {
+  const recv = new Map();
+  scene.traverse((o) => { if (o.material) for (const m of [].concat(o.material)) recv.set(m, recv.get(m) || o.receiveShadow); });
+  for (const [m, r] of recv) {
+    if (r || (m.isShaderMaterial && !m.lights)) continue;
+    const f0 = m.onBeforeCompile, key = Object.prototype.hasOwnProperty.call(m, 'customProgramCacheKey') ? m.customProgramCacheKey : null;
+    const wrap = function (sh, rd) { f0.call(this, sh, rd); sh.vertexShader = '#undef USE_SHADOWMAP\n' + sh.vertexShader; sh.fragmentShader = '#undef USE_SHADOWMAP\n' + sh.fragmentShader; };
+    wrap.f0 = f0; wrap.key = key;
+    m.onBeforeCompile = wrap;
+    m.customProgramCacheKey = function () { const ob = this.onBeforeCompile; return (key ? key.call(this) : (ob === wrap ? f0 : ob).toString()) + (ob === wrap ? '|sansOmbre' : ''); };
+    m.needsUpdate = true;
+  }
+}
 const NEAR_MAX = 900;
 function buildSeatsAndFans() {
   const seatGeo = mergeGeometries([
@@ -3043,7 +3150,6 @@ function buildSeatsAndFans() {
       col.setHex(pal(grp === 1 ? ULTRA : grp === 2 ? AWAY : HOME)); cols.push(col.r, col.g, col.b);
     }
   }
-  scene.add(seatMesh);
   fanCount = occ.length;
   fanMesh = new THREE.InstancedMesh(farGeo, fanMat, fanCount);
   occ.forEach((m, k) => fanMesh.setMatrixAt(k, m));
@@ -3053,8 +3159,13 @@ function buildSeatsAndFans() {
   farGeo.setAttribute('aInfo', new THREE.InstancedBufferAttribute(fanAttr.info, 4));
   farGeo.setAttribute('aSkin', new THREE.InstancedBufferAttribute(fanAttr.skin, 3));
   farGeo.setAttribute('aHold', new THREE.InstancedBufferAttribute(fanAttr.hold, 1));
-  fanMesh.frustumCulled = false; seatMesh.frustumCulled = false;
-  scene.add(fanMesh);
+  // secteurs de deux blocs voisins d'un même pan de tribune (voir crowdCull)
+  const grp = new Int32Array(blocs.length);
+  { let g = -1, prev = '', run = 0; blocs.forEach((b, i) => { const key = b.tier + '/' + b.pi; if (key !== prev || run === 2) { g++; run = 0; prev = key; } run++; grp[i] = g; }); }
+  const seatOfFan = new Int32Array(fanCount);
+  for (let i = 0; i < SEAT.n; i++) if (fanOfSeat[i] >= 0) seatOfFan[fanOfSeat[i]] = i;
+  sectorize(seatMesh, [], (i) => grp[SEAT.bloc[i]], 0.5, -0.1, 1.05);
+  sectorize(fanMesh, ['aInfo', 'aSkin', 'aHold'], (k) => grp[SEAT.bloc[seatOfFan[k]]], 0.75, -0.1, 2.3);
   // version détaillée pour les voisins proches
   const nearGeo = mergeGeometries([
     withParts(new THREE.CylinderGeometry(0.15, 0.17, 0.52, 14).scale(1, 1, 0.66).translate(0, 0.72, 0.07), 0, 0),
@@ -3361,6 +3472,30 @@ function setLED(mode, dur = 6) {
 /* écrans géants avec retransmission en direct */
 const tvRT = new THREE.WebGLRenderTarget(640, 274, { type: THREE.HalfFloatType });
 const tvCam = new THREE.PerspectiveCamera(20, 640 / 274, 1, 900);
+// l'écran géant n'est filmé que si un des deux écrans est dans le champ, face à la caméra (sinon personne ne voit cette image)
+let tvStale = true, tvScreens = null, holoU = null;
+const _tvF = new THREE.Frustum(), _tvM = new THREE.Matrix4(), _tvS = new THREE.Sphere(), _tvN = new THREE.Vector3(), _tvC = new THREE.Vector3();
+function tvWanted() {
+  if (!holoU) holoScene.traverse((o) => { if (o.material && o.material.uniforms && o.material.uniforms.uFeed) holoU = o.material.uniforms; });
+  if (holoU && holoU.uLive.value > 0) return true;
+  if (!tvScreens) tvScreens = SCR.list.map((g) => g.children.find((c) => c.material && c.material.map === tvRT.texture)).filter(Boolean);
+  if (!tvScreens.length) return true;
+  camera.updateMatrixWorld();
+  _tvF.setFromProjectionMatrix(_tvM.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+  _tvC.setFromMatrixPosition(camera.matrixWorld);
+  for (const v of tvScreens) {
+    let on = v.layers.test(camera.layers);
+    for (let o = v; o && on; o = o.parent) on = o.visible;
+    if (!on) continue;
+    v.updateWorldMatrix(true, false);
+    if (!v.geometry.boundingSphere) v.geometry.computeBoundingSphere();
+    _tvS.copy(v.geometry.boundingSphere).applyMatrix4(v.matrixWorld);
+    if (!_tvF.intersectsSphere(_tvS)) continue;
+    _tvN.set(0, 0, 1).transformDirection(v.matrixWorld);
+    if (_tvN.x * (_tvC.x - _tvS.center.x) + _tvN.y * (_tvC.y - _tvS.center.y) + _tvN.z * (_tvC.z - _tvS.center.z) > 0) return true;
+  }
+  return false;
+}
 tvCam.position.set(0, 19, 55.8);
 const SCR = { list: [], msg: null, msgT: 0, ctx: null, tex: null, last: 0 };
 function buildScreens() {
@@ -5743,9 +5878,13 @@ function loop() {
   tvCam.position.x = lerp(tvCam.position.x, ball.position.x * 0.45, Math.min(1, dt * 0.6));
   tvCam.lookAt(tvTgt);
   tvCam.fov = clamp(1000 / tvCam.position.distanceTo(tvTgt), 13, 30); tvCam.updateProjectionMatrix();
-  if (frame % 2 === 0) { renderer.setRenderTarget(tvRT); renderer.render(scene, tvCam); renderer.setRenderTarget(null); }
+  // l'écran géant n'est filmé que s'il est visible ; quand il le redevient, son image est refaite aussitôt
+  if (frame % 2 === 0 || tvStale) {
+    if (tvWanted()) { crowdCull(tvCam); renderer.setRenderTarget(tvRT); renderer.render(scene, tvCam); renderer.setRenderTarget(null); tvStale = false; }
+    else tvStale = true;
+  }
   renderer.shadowMap.needsUpdate = true;
-  composer.render(); holoRender();
+  crowdCull(camera); composer.render(); holoRender();
   // qualité adaptative
   if (MODE === 'overview' || MODE === 'seat') {
     perfAcc += dt; perfN++; perfT += dt;
@@ -5779,6 +5918,7 @@ async function boot() {
     buildPlayers(); buildMap(); buildLegend(); bindUI();
     LOAD.set(0.86); await nextFrame();
     { const e = ovPos(), r0 = Math.max(760, Math.hypot(e.x, e.z) * 1.5); camera.position.set(Math.cos(-2.2) * r0, Math.max(430, e.y * 1.4), Math.sin(-2.2) * r0); camera.lookAt(0, 0, 0); }
+    dropUnusedShadows();
     // shaders compilés pour la cible où le stade est vraiment dessiné (rtMain, comme l'écran géant ; l'hologramme, lui, va à l'écran),
     // et en parallèle : la page ne se fige plus (le bouton « Voir directement mes projets » reste utilisable pendant ce temps)
     renderer.setRenderTarget(rtMain); const cScene = renderer.compileAsync(scene, camera);

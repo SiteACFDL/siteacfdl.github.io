@@ -5779,7 +5779,11 @@ async function boot() {
     buildPlayers(); buildMap(); buildLegend(); bindUI();
     LOAD.set(0.86); await nextFrame();
     { const e = ovPos(), r0 = Math.max(760, Math.hypot(e.x, e.z) * 1.5); camera.position.set(Math.cos(-2.2) * r0, Math.max(430, e.y * 1.4), Math.sin(-2.2) * r0); camera.lookAt(0, 0, 0); }
-    renderer.compile(scene, camera); renderer.compile(holoScene, camera);
+    // shaders compilés pour la cible où le stade est vraiment dessiné (rtMain, comme l'écran géant ; l'hologramme, lui, va à l'écran),
+    // et en parallèle : la page ne se fige plus (le bouton « Voir directement mes projets » reste utilisable pendant ce temps)
+    renderer.setRenderTarget(rtMain); const cScene = renderer.compileAsync(scene, camera);
+    renderer.setRenderTarget(null); const cHolo = renderer.compileAsync(holoScene, camera);
+    await Promise.all([cScene, cHolo]);
     renderer.setRenderTarget(tvRT); renderer.render(scene, tvCam); renderer.setRenderTarget(null);
     composer.render();
     LOAD.set(1);
